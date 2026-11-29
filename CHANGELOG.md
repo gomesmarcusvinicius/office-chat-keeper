@@ -1,9 +1,10 @@
 # Histórico de versões
 
-## Ainda não lançado
+## 0.1.2
 
-Ideias adaptadas do projeto ai-memory (falhas silenciosas e operações de
-risco).
+Novos comandos para descobrir falhas silenciosas e recuperar mensagens, com
+ideias adaptadas do projeto ai-memory. Não muda o formato dos dados: basta
+atualizar.
 
 - **`doctor`**: autodiagnóstico que procura falhas silenciosas e mostra o
   comando que resolve cada uma: tarefa agendada apontando para um Python que
