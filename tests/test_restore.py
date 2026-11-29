@@ -241,6 +241,18 @@ def test_banco_a_mais_na_fonte_continua_bloqueando(tmp_path, monkeypatch, capsys
     assert_blocked(e, capsys, "o banco 'claude-office-snipped-results' existe na fonte e não no snapshot")
 
 
+def test_nao_restaura_enquanto_o_backup_automatico_roda(env, capsys):
+    from office_chat_keeper.lock import run_lock
+
+    capsys.readouterr()
+    before = tree(env.root)
+    with run_lock(env.data / "state"):  # um 'run' agendado em andamento
+        assert env.cli("restore-snapshot", env.spec(0), "--execute") == 1
+    assert "backup automático está rodando agora" in capsys.readouterr().out
+    assert tree(env.root) == before and env.confirmations == []
+    assert not (env.data / "pre-restore").exists()
+
+
 def test_confirmacao_errada_cancela(env, capsys):
     capsys.readouterr()
     env.answer = False

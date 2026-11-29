@@ -198,11 +198,14 @@ pipx install --force https://github.com/gomesmarcusvinicius/office-chat-keeper/r
 | Comando | O que faz |
 |---|---|
 | `status` | Mostra fontes, snapshots, arquivo, backup automático e alertas. Não altera nada. |
+| `doctor` | Autodiagnóstico: procura falhas silenciosas (tarefa apontando para um Python apagado, permissão da pasta desfeita, registro ilegível, arquivo corrompido, falta de cópia de segurança) e mostra o comando que resolve cada uma. Só lê. |
 | `run` | Snapshot do que mudou, ingestão no arquivo, exportação e verificação. |
 | `list` | Lista as conversas guardadas (`--app excel`, `--limit 10`). |
 | `search "termo"` | Busca no texto das mensagens (`--phrase`, `--kind`, `--conversation`, `--limit`). |
 | `export` | Refaz a exportação de todas as conversas (`--include-thinking`). |
 | `alerts` | Mostra os alertas (`--ack 3`, `--ack all`, `--all`). |
+| `backup --to D:\copia.zip` | Grava um .zip com o arquivo permanente (cópia consistente, mesmo com o backup automático rodando), as exportações e os relatórios. Não inclui os snapshots, que têm tokens. Nunca sobrescreve. |
+| `reprocess` | Relê os snapshots guardados e junta ao arquivo o que tinha ficado de fora (por exemplo, depois de uma correção na leitura). Simula por padrão; `--execute` grava, depois de copiar o arquivo. Não toca no Office. |
 | `verify` | Compara fontes e arquivo e grava um relatório. Não altera nada. |
 | `install-task` | Liga o backup automático (`--interval 30`). |
 | `uninstall-task` | Desliga o backup automático. Não apaga dados. |
@@ -235,6 +238,14 @@ office-chat-keeper search --kind user --kind assistant concilia*
     logs\           log sem conteúdo de conversa
     state\          estado interno (proteção da pasta, tarefa agendada)
 ```
+
+O arquivo permanente (`archive\`) é a memória de longo prazo: a retenção apaga
+snapshots antigos, ele guarda tudo. Faça de vez em quando uma cópia dele para
+outro disco com `office-chat-keeper backup --to <arquivo.zip>`; o `doctor`
+avisa quando a última cópia tem mais de 30 dias. Para voltar uma cópia,
+desligue o backup automático (`uninstall-task`), extraia
+`archive\conversas.sqlite` do .zip para a pasta de dados, rode `export` e
+religue (`install-task`).
 
 ## Limitações conhecidas
 

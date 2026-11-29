@@ -85,6 +85,9 @@ def ingest_snapshot(archive: Archive, snapshot: SnapshotInfo, *,
                     if not record.deleted and record.value is not None:
                         extras.append((database, store, record.key, record.value))
         report.unreadable = len(reader.errors)
+        # Só os ids (entre aspas na mensagem de erro): nunca conteúdo.
+        unreadable_ids = sorted({part.split("'")[1] for _db, _store, part in reader.errors
+                                 if part.count("'") >= 2})
 
     # Só confiamos em "a conversa não está na fonte" se a foto é coerente e
     # tudo foi lido. Senão, uma falha de leitura pareceria uma perda.
@@ -111,6 +114,25 @@ def ingest_snapshot(archive: Archive, snapshot: SnapshotInfo, *,
                     f"shrunk:{conv.id}:{len(conv.messages)}:{outcome.removed}", seen_at)
                 if alert:
                     report.alerts.append(alert)
+        # Registro ilegível: a cópia bruta existe, mas o arquivo pode ficar sem a
+        # versão mais nova. Vira alerta (antes ficava só no log, e passou dias
+        # sem ninguém ver). Um alerta aberto por fonte; some com a próxima
+        # leitura completa.
+        unreadable_key = f"unreadable:{source_id}"
+        if report.unreadable:
+            alert = archive.add_alert(
+                Alert("unreadable_records",
+                      f"Possível perda de histórico: {report.unreadable} registro(s) do snapshot "
+                      f"{name} (fonte {source_id}) não puderam ser lidos. A cópia bruta está "
+                      f"guardada, mas o arquivo permanente pode ter ficado sem as mensagens mais "
+                      f"novas. Atualize a ferramenta e rode 'office-chat-keeper reprocess'.",
+                      source_id, {"snapshot": name, "unreadable": report.unreadable,
+                                  "unreadable_ids": unreadable_ids}),
+                unreadable_key, seen_at)
+            if alert:
+                report.alerts.append(alert)
+        else:
+            archive.resolve_alerts("unreadable_records", seen_at, dedup_key=unreadable_key)
         for database, store, key, value in extras:
             archive.store_extra_record(database, store, key, value, seen_at)
         report.extra_records = len(extras)
@@ -139,6 +161,7 @@ def _alert_ids(alert: Alert) -> str:
     details = alert.details
     ids = [c.get("id") for c in details.get("conversations", [])]
     ids += details.get("absent_ids", [])
+    ids += details.get("unreadable_ids", [])
     if details.get("conversation_id"):
         ids.append(details["conversation_id"])
     return ",".join(str(i) for i in ids[:20]) or "-"
@@ -180,6 +203,87 @@ def ingest_pending(cfg: Config, archive: Archive) -> list[IngestReport]:
                                   stable=snap.stable, conversations=None,
                                   error=type(exc).__name__)
             reports.append(IngestReport(source_id, snap.path.name, error=type(exc).__name__))
+    return reports
+
+
+@dataclass
+class ReprocessReport:
+    source_id: str
+    snapshot: str
+    conversations: list[ConversationIngest] = field(default_factory=list)
+    unreadable: int = 0
+    error: str = ""
+
+    def count(self, outcome: str) -> int:
+        return sum(1 for c in self.conversations if c.outcome == outcome)
+
+
+class _DryRun(Exception):
+    """Interrompe a transação de propósito: na simulação nada é gravado."""
+
+
+def reprocess_snapshots(cfg: Config, archive: Archive, snapshots: list[SnapshotInfo], *,
+                        execute: bool, now: datetime | None = None) -> list[ReprocessReport]:
+    """Lê de novo snapshots já ingeridos e junta ao arquivo o que faltava.
+
+    Para que serve: depois de uma correção na leitura (como a da 0.1.1),
+    snapshots que antes tinham registros ilegíveis passam a ser lidos por
+    inteiro, e as mensagens que tinham ficado de fora entram no arquivo.
+
+    Garantias:
+    * as regras do arquivo valem como sempre (só acrescenta; versão mais
+      antiga nunca substitui a atual);
+    * não gera alertas de ausência nem mexe na marca "não está mais na
+      origem": um snapshot do passado não diz nada sobre o presente;
+    * sem ``execute``, roda tudo dentro de uma transação desfeita no fim.
+    """
+    now = now or datetime.now(timezone.utc)
+    ordered = sorted(snapshots, key=lambda s: (s.taken_at, s.path.name))
+    newest: dict[str, str] = {}
+    for snap in ordered:
+        newest[snap.path.parent.name] = snap.path.name
+
+    # Leitura (lenta) antes de abrir a transação.
+    reports: list[ReprocessReport] = []
+    batches = []
+    present_now: set[str] = set()
+    clean_newest: set[str] = set()
+    for snap in ordered:
+        source_id = snap.path.parent.name
+        report = ReprocessReport(source_id, snap.path.name)
+        reports.append(report)
+        try:
+            with SnapshotReader.from_snapshot(snap.path) as reader:
+                conversations, _warnings = load_conversations(reader)
+                report.unreadable = len(reader.errors)
+        except Exception as exc:  # um snapshot ruim não impede os outros
+            report.error = type(exc).__name__
+            continue
+        if newest[source_id] == snap.path.name:
+            present_now |= {c.id for c in conversations}
+            if not report.unreadable:
+                clean_newest.add(source_id)
+        batches.append((snap, report, conversations))
+
+    try:
+        with archive.transaction():
+            saved = archive.presence()
+            for snap, report, conversations in batches:
+                for conv in conversations:
+                    report.conversations.append(archive.ingest_conversation(
+                        conv, source_id=report.source_id, snapshot=report.snapshot,
+                        seen_at=snap.taken_at))
+            archive.restore_presence(saved, now=now, present_now=present_now)
+            for source_id in clean_newest:
+                archive.resolve_alerts("unreadable_records", now,
+                                       dedup_key=f"unreadable:{source_id}")
+            if not execute:
+                raise _DryRun
+    except _DryRun:
+        pass
+    log.info("reprocessamento: snapshots=%d executado=%s mensagens_novas=%d ilegiveis=%d",
+             len(reports), execute, sum(c.added for r in reports for c in r.conversations),
+             sum(r.unreadable for r in reports))
     return reports
 
 

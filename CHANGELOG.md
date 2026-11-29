@@ -1,5 +1,28 @@
 # Histórico de versões
 
+## Ainda não lançado
+
+Ideias adaptadas do projeto ai-memory (falhas silenciosas e operações de
+risco).
+
+- **`doctor`**: autodiagnóstico que procura falhas silenciosas e mostra o
+  comando que resolve cada uma: tarefa agendada apontando para um Python que
+  não existe mais, permissão da pasta desfeita, backup que parou de rodar,
+  arquivo permanente corrompido, registro ilegível no snapshot mais novo e
+  falta de cópia de segurança recente. Só lê.
+- **Registro ilegível vira alerta** (com notificação), em vez de ficar só no
+  log. O alerta se resolve sozinho na próxima leitura completa.
+- **`backup --to <arquivo.zip>`**: cópia consistente do arquivo permanente
+  (API de backup do SQLite, conferida), das exportações e dos relatórios, sem
+  os snapshots (que têm tokens).
+- **`reprocess`**: relê os snapshots guardados e junta ao arquivo as mensagens
+  que tinham ficado de fora, sem mexer na marca "não está mais na origem" nem
+  fazer a última cópia bruta voltar para um snapshot mais velho. Simula por
+  padrão; `--execute` copia o arquivo antes de gravar. Resolve o limite citado
+  nas notas da 0.1.1.
+- `restore-snapshot --execute` e `reprocess --execute` esperam o backup
+  automático terminar (mesma trava), para não ver a fonte pela metade.
+
 ## 0.1.1
 
 Traz uma correção importante na leitura das conversas grandes: quem usa a
