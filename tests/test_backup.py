@@ -65,6 +65,15 @@ def test_backup_nunca_sobrescreve(data, tmp_path, capsys):
     assert dest.read_bytes() == b"algo que ja existia"
 
 
+def test_backup_com_pasta_impossivel_da_mensagem_e_nao_traceback(data, tmp_path, capsys):
+    folder, root = data
+    blocker = tmp_path / "um-arquivo"  # um arquivo no lugar da pasta: mkdir falha
+    blocker.write_text("x")
+    assert cli.main(["--data-dir", str(folder), "--source-root", str(root),
+                     "backup", "--to", str(blocker / "sub" / "b.zip")]) == 2
+    assert "não consegui criar a pasta" in capsys.readouterr().err
+
+
 def test_backup_recusa_destino_na_pasta_do_office(data, capsys):
     folder, root = data
     assert cli.main(["--data-dir", str(folder), "--source-root", str(root),

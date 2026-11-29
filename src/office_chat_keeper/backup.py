@@ -96,7 +96,11 @@ def create_backup(cfg: Config, dest: Path, *, now: datetime | None = None) -> Ba
         raise BackupError("o destino não pode ficar dentro da pasta do Office")
     if not cfg.archive_path.is_file():
         raise BackupError("ainda não há arquivo permanente; rode 'office-chat-keeper run' antes")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BackupError(f"não consegui criar a pasta {dest.parent} ({exc.strerror or exc}); "
+                          "confira se o disco existe e se você pode gravar nele") from exc
     now = now or datetime.now().astimezone()
 
     with tempfile.TemporaryDirectory(prefix="ock-backup-") as tmp:
@@ -136,6 +140,9 @@ def create_backup(cfg: Config, dest: Path, *, now: datetime | None = None) -> Ba
                 }, indent=2, ensure_ascii=False))
             # Renomear é instantâneo: nunca fica um .zip "pela metade" com o nome final.
             os.replace(partial, dest)
+        except OSError as exc:  # disco cheio, sem permissão, pendrive removido
+            partial.unlink(missing_ok=True)
+            raise BackupError(f"não consegui gravar {dest} ({exc.strerror or exc})") from exc
         except BaseException:
             partial.unlink(missing_ok=True)
             raise

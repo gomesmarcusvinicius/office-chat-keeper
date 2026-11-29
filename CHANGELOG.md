@@ -1,5 +1,11 @@
 # Histórico de versões
 
+## Ainda não lançado
+
+- `backup --to`: um destino em disco que não existe (ou sem permissão, ou
+  disco cheio) mostrava um erro técnico do Python; agora mostra uma mensagem
+  clara e não deixa arquivo pela metade.
+
 ## 0.1.2
 
 Novos comandos para descobrir falhas silenciosas e recuperar mensagens, com
