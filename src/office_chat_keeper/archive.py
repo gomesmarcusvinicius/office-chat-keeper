@@ -853,6 +853,34 @@ class Archive:
             "WHERE last_source_id=? AND missing_since IS NULL", (source_id,)).fetchall()
         return [(r["user_id"], r["org_id"]) for r in rows]
 
+    def presence(self) -> dict[str, sqlite3.Row]:
+        """Estado "presente" de cada conversa: onde e quando foi vista por último."""
+        return {r["id"]: r for r in self._db.execute(
+            "SELECT id, missing_since, last_seen_at, last_source_id, last_snapshot "
+            "FROM conversations")}
+
+    def restore_presence(self, saved: dict[str, sqlite3.Row], *, now: datetime,
+                         present_now: set[str]) -> None:
+        """Desfaz o que uma ingestão de snapshots ANTIGOS diria sobre o presente.
+
+        Reprocessar um snapshot do passado acrescenta mensagens, mas não prova
+        que a conversa está na fonte hoje, nem pode fazer a "última cópia bruta"
+        voltar para um snapshot mais velho (a retenção apagaria a mais nova).
+        """
+        for conv_id, old in saved.items():
+            self._db.execute("UPDATE conversations SET missing_since=? WHERE id=?",
+                             (old["missing_since"], conv_id))
+            self._db.execute(
+                "UPDATE conversations SET last_seen_at=?, last_source_id=?, last_snapshot=? "
+                "WHERE id=? AND last_seen_at < ?",
+                (old["last_seen_at"], old["last_source_id"], old["last_snapshot"], conv_id,
+                 old["last_seen_at"]))
+        # Conversa que só agora pôde ser lida e não está no snapshot mais novo
+        # da fonte: fica marcada como ausente desde já.
+        for conv_id in self.conversation_ids() - set(saved) - present_now:
+            self._db.execute("UPDATE conversations SET missing_since=? WHERE id=? "
+                             "AND missing_since IS NULL", (_iso(now), conv_id))
+
     def pinned_snapshots(self) -> dict[str, set[str]]:
         """Snapshots que a retenção não pode apagar: fonte -> nomes.
 

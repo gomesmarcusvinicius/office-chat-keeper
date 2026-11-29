@@ -3,6 +3,10 @@
 Comandos:
 
 * ``status`` -> só olha: fontes, snapshots, arquivo permanente e alertas.
+* ``doctor`` -> autodiagnóstico: procura falhas silenciosas e diz como resolver.
+* ``backup`` -> grava um .zip com o arquivo permanente e as exportações.
+* ``reprocess`` -> relê snapshots guardados e junta o que faltava (simula por
+  padrão; ``--execute`` grava).
 * ``run``    -> snapshot do que mudou, ingestão no arquivo permanente e
   exportação do que há de novo (Markdown, JSON, imagens).
 * ``list``   -> lista as conversas guardadas no arquivo.
@@ -349,15 +353,24 @@ def cmd_restore_snapshot(cfg: Config, spec: str | None, target_id: str | None, e
         print("\nNada foi alterado.")
         return 1
     _setup_logging(cfg)
-    print()
-    if not _ask_confirmation(f"RESTAURAR {target.source_id}"):
-        print("Cancelado. Nada foi alterado.")
-        return 1
-    try:
-        result = execute_restore(cfg, plan)
-    except RestoreError as exc:
-        print(f"ERRO: {exc}", file=sys.stderr)
-        return 1
+    from .lock import run_lock
+
+    # A mesma trava do backup automático: um 'run' no meio da troca de pastas
+    # veria a fonte pela metade e poderia registrar um falso alarme de perda.
+    with run_lock(cfg.state_dir) as acquired:
+        if not acquired:
+            print("O backup automático está rodando agora. Espere um minuto e tente de novo. "
+                  "Nada foi alterado.")
+            return 1
+        print()
+        if not _ask_confirmation(f"RESTAURAR {target.source_id}"):
+            print("Cancelado. Nada foi alterado.")
+            return 1
+        try:
+            result = execute_restore(cfg, plan)
+        except RestoreError as exc:
+            print(f"ERRO: {exc}", file=sys.stderr)
+            return 1
     print(f"Restauração concluída e conferida: {len(result.restored_ids)} conversa(s) no banco.")
     print(f"    cópia de segurança do estado anterior: {result.backup_dir}")
     print(f"    registro e instrução para desfazer:    {result.report}")
@@ -419,6 +432,125 @@ def cmd_restore_script(cfg: Config, target_id: str | None, only: list[str] | Non
     return 0
 
 
+def cmd_backup(cfg: Config, dest: str) -> int:
+    from .backup import BackupError, create_backup
+
+    _setup_logging(cfg)
+    try:
+        result = create_backup(cfg, Path(dest))
+    except BackupError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 2
+    log.info("backup: arquivo=%s conversas=%d mensagens=%d bytes=%d",
+             result.path.name, result.conversations, result.messages, result.size)
+    from .doctor import LAST_BACKUP_NAME, record_event
+
+    record_event(cfg, LAST_BACKUP_NAME, conversations=result.conversations)
+    print(f"Cópia de segurança gravada: {result.path}")
+    print(f"    {result.conversations} conversa(s), {result.messages} mensagem(ns), "
+          f"{result.files} arquivo(s), {_human_size(result.size)}")
+    print(f"    SHA-256 do arquivo permanente copiado: {result.db_sha256}")
+    print("    Não inclui os snapshots brutos (têm tokens de conectores).")
+    print("    O .zip tem o conteúdo das conversas: guarde-o como a própria pasta de dados.")
+    root = onedrive_root_for(result.path)
+    if root is not None:
+        print(f"AVISO: o .zip ficou dentro do OneDrive ({root.name}); sincronizá-lo pode ferir a "
+              "política da sua empresa.")
+    return 0
+
+
+def cmd_reprocess(cfg: Config, specs: list[str] | None, execute: bool) -> int:
+    from .backup import BackupError, copy_archive_db
+    from .lock import run_lock
+    from .pipeline import export_changed, reprocess_snapshots
+
+    archive = _open_archive(cfg)
+    if archive is None:
+        return 0
+    snapshots = []
+    by_source = {d.name: list_snapshots(d) for d in sorted(cfg.snapshots_dir.iterdir())
+                 if d.is_dir()} if cfg.snapshots_dir.is_dir() else {}
+    if specs:
+        for spec in specs:
+            source_id, _, name = spec.replace("\\", "/").partition("/")
+            match = [s for s in by_source.get(source_id, []) if s.path.name == name]
+            if not match:
+                with archive:
+                    pass
+                print(f"ERRO: snapshot '{spec}' não encontrado (formato: <fonte>/<snapshot>).",
+                      file=sys.stderr)
+                return 2
+            snapshots += match
+    else:
+        snapshots = [s for snaps in by_source.values() for s in snaps]
+    if not snapshots:
+        with archive:
+            pass
+        print("Nenhum snapshot para reprocessar.")
+        return 0
+
+    _setup_logging(cfg)
+    with run_lock(cfg.state_dir) as acquired, archive:
+        if not acquired:
+            print("O backup automático está rodando agora. Espere um minuto e tente de novo. "
+                  "Nada foi alterado.")
+            return 1
+        safety = None
+        if execute:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = cfg.archive_path.with_name(f"conversas-antes-de-reprocessar-{stamp}.sqlite")
+            try:
+                copy_archive_db(cfg.archive_path, safety)
+            except BackupError as exc:
+                print(f"ERRO: {exc}. Nada foi alterado.", file=sys.stderr)
+                return 1
+        print(f"Relendo {len(snapshots)} snapshot(s); pode levar alguns minutos...")
+        reports = reprocess_snapshots(cfg, archive, snapshots, execute=execute)
+        for r in reports:
+            prefix = f"[{r.source_id}] {r.snapshot}"
+            if r.error:
+                print(f"{prefix}: FALHA ao ler ({r.error}); ignorado")
+                continue
+            added = sum(c.added for c in r.conversations)
+            line = (f"{prefix}: {len(r.conversations)} conversa(s), "
+                    f"{added} mensagem(ns) que faltavam")
+            if r.unreadable:
+                line += f", {r.unreadable} registro(s) ainda ilegível(is)"
+            print(line)
+        total = sum(c.added for r in reports for c in r.conversations)
+        exports = []
+        if execute:
+            exports, _ = export_changed(cfg, archive)
+    if not execute:
+        print(f"\nSIMULAÇÃO: {total} mensagem(ns) entrariam no arquivo. Nada foi gravado. "
+              "Para gravar, acrescente --execute.")
+        return 0
+    print(f"\nPronto: {total} mensagem(ns) entraram no arquivo permanente; "
+          f"{len(exports)} conversa(s) exportada(s) de novo.")
+    print(f"    cópia do arquivo de antes: {safety}")
+    print("    As marcas de 'não está mais na origem' e os alertas de ausência não mudaram.")
+    return 0
+
+
+def cmd_doctor(cfg: Config) -> int:
+    import platform
+
+    from .doctor import OK, PROBLEM, WARN, run_checks
+
+    print(banner())
+    print(f"Python {platform.python_version()} ({sys.executable})")
+    print("Conferindo (só leitura; ler o snapshot mais novo pode levar alguns segundos)...\n")
+    checks = run_checks(cfg)
+    label = {OK: "[ok]      ", WARN: "[AVISO]   ", PROBLEM: "[PROBLEMA]"}
+    for check in checks:
+        print(f"{label[check.level]} {check.title}" + (f": {check.detail}" if check.detail else ""))
+        if check.fix and check.level != OK:
+            print(f"           como resolver: {check.fix}")
+    counts = {level: sum(1 for c in checks if c.level == level) for level in (OK, WARN, PROBLEM)}
+    print(f"\nResumo: {counts[OK]} ok, {counts[WARN]} aviso(s), {counts[PROBLEM]} problema(s).")
+    return 1 if counts[PROBLEM] else 0
+
+
 def _print_alerts(alerts: list, *, heading: bool) -> None:
     if heading:
         print(f"Alertas abertos: {len(alerts)}")
@@ -439,7 +571,11 @@ def cmd_run(cfg: Config) -> int:
             log.info("run: dispensado (outra execucao em andamento)")
             return 0
         try:
-            return _run_backup(cfg, ok, detail)
+            code = _run_backup(cfg, ok, detail)
+            from .doctor import LAST_RUN_NAME, record_event
+
+            record_event(cfg, LAST_RUN_NAME, ok=code == 0)  # o 'doctor' confere se o backup roda
+            return code
         except Exception as exc:
             # Rodando agendado não há tela: o log é o único lugar onde o erro
             # aparece. Gravamos o tipo do erro e onde ele ocorreu (arquivo,
@@ -776,6 +912,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-root", help="pasta de origem a varrer (padrão: Wef\\webview2 do Office)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="comando")
     sub.add_parser("status", help="mostra fontes, snapshots, arquivo e alertas")
+    sub.add_parser("doctor", help="autodiagnóstico: procura falhas silenciosas e diz como resolver",
+                   description="Confere a tarefa agendada, a permissão da pasta, a integridade do "
+                               "arquivo permanente, a leitura do snapshot mais novo e a última "
+                               "cópia de segurança. Só lê. Sai com código 1 se houver problema.")
     sub.add_parser("run", help="snapshot + arquivo permanente + exportação do que for novo")
     listing = sub.add_parser("list", help="lista as conversas guardadas no arquivo permanente")
     listing.add_argument("--app", help="filtra por app (excel, word, powerpoint, outlook)")
@@ -833,6 +973,22 @@ def build_parser() -> argparse.ArgumentParser:
     script.add_argument("--conversation", action="append", metavar="ID",
                         help="inclui esta conversa (início do id), mesmo que já esteja na fonte; "
                              "repetível. Sem isso, entram as que faltam na fonte")
+    backup = sub.add_parser(
+        "backup", help="grava um .zip com o arquivo permanente e as exportações",
+        description="Cópia de segurança para guardar em outro lugar: o arquivo permanente "
+                    "(copiado de forma consistente, mesmo com o backup automático rodando), as "
+                    "exportações e os relatórios. Não inclui os snapshots brutos, que têm tokens.")
+    backup.add_argument("--to", required=True, metavar="ARQUIVO.zip",
+                        help="onde gravar o .zip (nunca sobrescreve)")
+    reprocess = sub.add_parser(
+        "reprocess", help="relê snapshots guardados e junta o que faltava (simula por padrão)",
+        description="Depois de uma correção na leitura, relê os snapshots já guardados e junta "
+                    "ao arquivo permanente as mensagens que tinham ficado de fora. Só acrescenta. "
+                    "Sem --execute, só mostra o que entraria. Não toca na pasta do Office.")
+    reprocess.add_argument("--snapshot", action="append", metavar="FONTE/SNAPSHOT",
+                           help="só este snapshot (repetível); sem isto, todos")
+    reprocess.add_argument("--execute", action="store_true",
+                           help="grava de verdade (antes copia o arquivo permanente)")
     alerts = sub.add_parser("alerts", help="mostra os alertas de possível perda")
     alerts.add_argument("--ack", nargs="+", metavar="N",
                         help="marca como visto(s): números dos alertas, ou 'all'")
@@ -851,6 +1007,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "status":
         return cmd_status(cfg)
+    if args.command == "doctor":
+        return cmd_doctor(cfg)
     if args.command == "run":
         return cmd_run(cfg)
     if args.command == "export":
@@ -862,6 +1020,10 @@ def main(argv: list[str] | None = None) -> int:
                           conversation=args.conversation, limit=max(1, args.limit))
     if args.command == "alerts":
         return cmd_alerts(cfg, args.ack, args.show_all)
+    if args.command == "backup":
+        return cmd_backup(cfg, args.to)
+    if args.command == "reprocess":
+        return cmd_reprocess(cfg, args.snapshot, args.execute)
     if args.command == "verify":
         return cmd_verify(cfg, args.test_notification)
     if args.command == "restore-script":

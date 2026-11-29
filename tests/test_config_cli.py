@@ -127,6 +127,38 @@ def test_cli_snapshot_ilegivel_e_guardado_mas_sinalizado(tmp_path, capsys, no_ic
     assert "FALHA" not in capsys.readouterr().out
 
 
+def test_registro_ilegivel_vira_alerta_e_some_quando_a_leitura_volta(tmp_path, capsys, no_icacls,
+                                                                     notifications):
+    """Um registro que não pode ser lido não pode ficar só no log (já passou dias assim)."""
+    import shutil
+
+    root = tmp_path / "webview2"
+    idb = root / "aaaa_ADAL" / "2" / "0" / "EBWebView" / "Default" / "IndexedDB"
+    data = tmp_path / "dados"
+    args = ["--data-dir", str(data), "--source-root", str(root)]
+    db = build_sample_storage(idb)
+    db.write()
+    for blob in [p for p in db.blob_dir.rglob("*") if p.is_file()]:
+        blob.unlink()  # a conversa aponta para um blob que não existe
+
+    assert cli.main([*args, "run"]) == 0
+    out = capsys.readouterr().out
+    assert "1 registro(s) do snapshot" in out and "não puderam ser lidos" in out
+    assert "office-chat-keeper reprocess" in out
+    assert notifications, "uma leitura incompleta é perda possível: precisa notificar"
+
+    assert cli.main([*args, "status"]) == 0
+    assert "não puderam ser lidos" in capsys.readouterr().out
+
+    # Leitura normal de novo (snapshot novo e íntegro): o alerta se resolve sozinho.
+    shutil.rmtree(idb)
+    build_sample_storage(idb).write()
+    assert cli.main([*args, "run"]) == 0
+    capsys.readouterr()
+    assert cli.main([*args, "alerts"]) == 0
+    assert "não puderam ser lidos" not in capsys.readouterr().out
+
+
 def test_cli_sem_fontes_nao_e_erro(tmp_path, capsys, no_icacls):
     empty = tmp_path / "vazio"
     empty.mkdir()

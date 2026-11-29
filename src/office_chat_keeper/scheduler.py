@@ -284,6 +284,19 @@ def installed_task_name(cfg: Config) -> str:
         return default_task_name()
 
 
+def task_command(cfg: Config, task_name: str | None = None) -> str | None:
+    """O programa que a tarefa executa (o ``pythonw.exe`` da instalação), ou None."""
+    if os.name != "nt":
+        return None
+    proc = _schtasks("/Query", "/TN", task_name or installed_task_name(cfg), "/XML")
+    match = re.search(r"<Command>(.*?)</Command>", proc.stdout or "", re.S)
+    if proc.returncode != 0 or not match:
+        return None
+    from html import unescape
+
+    return unescape(match.group(1).strip().strip('"'))
+
+
 def query_task(cfg: Config, task_name: str | None = None) -> TaskInfo | None:
     """Estado da tarefa segundo o Windows, ou None se ela não existe."""
     if os.name != "nt":
